@@ -31,7 +31,7 @@ const MELI_API = "https://api.mercadolibre.com";
 const MELI_AUTH = "https://auth.mercadolivre.com.br/authorization";
 const TOKEN_KEY = "mercadolivre:oauth:tokens";
 const SAO_PAULO_TZ = "America/Sao_Paulo";
-const SERVER_VERSION = "0.17.32";
+const SERVER_VERSION = "0.17.33";
 
 function textResult(value: unknown) {
   return {
@@ -1688,6 +1688,106 @@ function createServer(env: Env) {
     audit: (prefix, entry) => recordOperationAudit(env, prefix, entry)
   });
 
+
+  // Official listing diagnostics. Never infer a clean listing from an unavailable API.
+  const diagnosticRead = async (path: string, params: Record<string, string | undefined> = {}) => {
+    try {
+      const data = await meliGet(env, path, params);
+      return { disponivel: true as const, dados: data };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = message.match(/\b(400|401|403|404|405|429|500|502|503|504)\b/)?.[1] ?? null;
+      return { disponivel: false as const, codigo_http: code, erro: "Consulta oficial indisponivel; nao significa ausencia de sinalizacao." };
+    }
+  };
+
+  server.registerTool(
+    "consultar_sinalizacoes_anuncios",
+    {
+      description: "Consulta sinalizacoes oficiais de anuncios da conta Stop Kar: status, substatus, tags, alertas de qualidade e acoes pendentes (/item/ID/performance), ultima moderacao e historico de infracoes por item. Inclui medidas declaradas e medidas da plataforma, sem confundir ausencia de dados com ausencia de alerta. Aceita ate 10 MLBs ou pagina da conta inteira. Somente leitura.",
+      inputSchema: {
+        item_ids: z.array(z.string().regex(/^MLB\d+$/)).min(1).max(10).optional(),
+        status: z.enum(["all", "active", "paused", "pending", "closed"]).optional().default("all"),
+        offset: z.number().int().min(0).optional().default(0),
+        limite: z.number().int().min(1).max(10).optional().default(5)
+      }
+    },
+    async ({ item_ids, status, offset, limite }) => {
+      const me = await meliGet(env, "/users/me");
+      const seller = String(me?.id ?? "");
+      if (!/^\d+$/.test(seller)) throw new Error("Conta vendedora nao confirmada.");
+      let ids: string[] = [];
+      let total: number | null = null;
+      let nextOffset: number | null = null;
+      if (item_ids?.length) {
+        ids = [...new Set(item_ids)];
+      } else {
+        const page = await meliGet(env, "/users/" + seller + "/items/search", {
+          ...(status === "all" ? {} : { status }), limit: String(limite), offset: String(offset)
+        });
+        if (!Array.isArray(page?.results)) throw new Error("Busca de anuncios nao retornou resultados validos.");
+        ids = page.results.map(String).filter((id: string) => /^MLB\d+$/.test(id));
+        total = typeof page?.paging?.total === "number" ? page.paging.total : null;
+        const next = offset + page.results.length;
+        nextOffset = page.results.length > 0 && (total === null ? page.results.length === limite : next < total) ? next : null;
+      }
+      const itens: any[] = [];
+      for (let i = 0; i < ids.length; i += 2) {
+        const rows = await Promise.all(ids.slice(i, i + 2).map(async id => {
+          const itemResult = await diagnosticRead("/items/" + id, { include_attributes: "all", include_internal_attributes: "true" });
+          if (!itemResult.disponivel) return { item_id: id, consulta_item: itemResult };
+          const item = itemResult.dados;
+          if (String(item?.seller_id ?? "") !== seller) return { item_id: id, erro: "Anuncio nao pertence a conta autorizada ou propriedade nao confirmada." };
+          const [performance, moderacao, infracoes] = await Promise.all([
+            diagnosticRead("/item/" + id + "/performance"),
+            diagnosticRead("/moderations/last_moderation/" + id + "-ITM", { language: "PT" }),
+            diagnosticRead("/moderations/infractions/" + seller, { related_item_id: id, element_type: "ITM", language: "PT", limit: "20", offset: "0" })
+          ]);
+          const attrs = Array.isArray(item.attributes) ? item.attributes : [];
+          const medidas = attrs.filter((a: any) => /^(SELLER_PACKAGE_|PACKAGE_)/.test(String(a?.id ?? "")))
+            .map((a: any) => ({ id: a.id, valor: a.value_name ?? null, estrutura: a.value_struct ?? null }));
+          return {
+            item_id: id, titulo: item.title ?? null, sku: getSellerSku(item),
+            status: item.status ?? null, sub_status: item.sub_status ?? [], tags: item.tags ?? [],
+            avisos_item: item.warnings ?? null,
+            envio: { logistica: item.shipping?.logistic_type ?? null, tags: item.shipping?.tags ?? [], dimensoes: item.shipping?.dimensions ?? null, atributos_embalagem: medidas },
+            performance, moderacao, infracoes,
+            aviso: "Infracoes sao historicas; performance inclui objetivos concluidos e pendentes. A API pode nao expor todos os alertas exclusivos do painel, inclusive medidas incorretas. Ausencia de um alerta nao prova resolucao."
+          };
+        }));
+        itens.push(...rows);
+      }
+      return textResult({
+        somente_leitura: true, conta_vendedora: seller, total_anuncios_busca: total,
+        proximo_offset: nextOffset, consultados: itens.length, itens,
+        cobertura_painel: "parcial: nao garante equivalencia com a lista de sinalizados do painel"
+      });
+    }
+  );
+
+  server.registerTool(
+    "listar_infracoes_anuncios",
+    {
+      description: "Lista o historico oficial de infracoes de anuncios da conta Stop Kar, com motivos, solucoes e paginacao. Nao confunde infracao historica com alerta ativo. Somente leitura.",
+      inputSchema: {
+        data_inicial: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        data_final: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        offset: z.number().int().min(0).optional().default(0),
+        limite: z.number().int().min(1).max(50).optional().default(20)
+      }
+    },
+    async ({ data_inicial, data_final, offset, limite }) => {
+      const me = await meliGet(env, "/users/me");
+      const seller = String(me?.id ?? "");
+      if (!/^\d+$/.test(seller)) throw new Error("Conta vendedora nao confirmada.");
+      const resultado = await diagnosticRead("/moderations/infractions/" + seller, {
+        element_type: "ITM", language: "PT", date_created_since: data_inicial,
+        date_created_to: data_final, limit: String(limite), offset: String(offset)
+      });
+      return textResult({ somente_leitura: true, conta_vendedora: seller, offset, limite, resultado,
+        aviso: "Historico oficial; nao representa necessariamente alertas ativos ou a totalidade do painel." });
+    }
+  );
 
   // Compatibilidades de autopecas: somente leitura por padrao e inclusao aditiva,
   // nunca substitui ou elimina compatibilidades previamente cadastradas.
