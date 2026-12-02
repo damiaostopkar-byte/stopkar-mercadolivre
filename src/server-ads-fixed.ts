@@ -5,6 +5,7 @@ interface Env {
   MELI_CLIENT_SECRET?: string;
   MELI_REDIRECT_URI?: string;
   MCP_SHARED_SECRET?: string;
+  MCP_CLAUDE_SECRET?: string;
   MELI_TOKENS?: KVNamespace;
   ADS_WRITES_ENABLED?: string;
 }
@@ -393,8 +394,28 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/mcp") {
+      // Authenticate before any tool interception, including Product Ads.
+      const authorization = request.headers.get("authorization");
+      const sharedAuthorized = Boolean(
+        env.MCP_SHARED_SECRET && authorization === `Bearer ${env.MCP_SHARED_SECRET}`
+      );
+      const claudeAuthorized = Boolean(
+        env.MCP_CLAUDE_SECRET && authorization === `Bearer ${env.MCP_CLAUDE_SECRET}`
+      );
+      if (!sharedAuthorized && !claudeAuthorized) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+
       const intercepted = await interceptMcpToolCall(request, env);
       if (intercepted) return intercepted;
+
+      // The original worker retains its existing shared-secret check.
+      // Normalize only an already authenticated Claude request, internally.
+      if (claudeAuthorized && !sharedAuthorized && env.MCP_SHARED_SECRET) {
+        const headers = new Headers(request.headers);
+        headers.set("authorization", `Bearer ${env.MCP_SHARED_SECRET}`);
+        request = new Request(request, { headers });
+      }
     }
     return originalWorker.fetch(request as any, env as any, ctx);
   }
